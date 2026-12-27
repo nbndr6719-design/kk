@@ -1,21 +1,7 @@
 // ============================================================================
-//  Valorant TriggerBot - external, pixel based, fires only on target body
-//
-//  - Reads screen pixels around the crosshair via GDI.
-//  - Fires left-click via Interception ONLY when the exact center pixel
-//    under the crosshair matches the enemy highlight color.
-//  - Stops firing the moment the crosshair leaves the body.
-//  - Nothing is injected into the game and the game's memory is never read.
-//
-//  Build (64-bit):
-//    MSVC  : cl /O2 /EHsc triggerbot.cpp
-//    MinGW : g++ -O2 -static triggerbot.cpp -o triggerbot.exe -luser32 -lgdi32 -lwinmm
-//
-//  Requires:
-//    - Interception driver installed
-//    - interception.dll (x64) next to triggerbot.exe
-//    - Run triggerbot.exe as administrator
-//    - Valorant display mode: Windowed Fullscreen
+//  Valorant External - Triggerbot (Red) + Aimbot (Red)  ONE FILE
+//  File name: triggerbot.cpp
+//  Keys: F8 = Triggerbot, F9 = Aimbot, F10 = Quit
 // ============================================================================
 
 #define WIN32_LEAN_AND_MEAN
@@ -29,6 +15,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <cstdint>
+#include <cmath>
 
 #ifdef _MSC_VER
 #pragma comment(lib, "user32.lib")
@@ -36,36 +23,38 @@
 #pragma comment(lib, "winmm.lib")
 #endif
 
-// --------------------------------- CONFIG -----------------------------------
-#define ENEMY_COLOR     1    // 1 = Purple RGB(250,100,250), 2 = Yellow RGB(255,255,0)
-#define COLOR_TOLERANCE 55
-#define SCAN_RADIUS     5    // 11x11
-#define MIN_PIXELS      2
+// -------------------- CONFIG --------------------
+#define PIX_TOL         60     // هامش اللون الأحمر
+#define FOV             150    // مجال فحص/الأيمبوت حول الكروسهير (بكسل)
 
-#define REACTION_MIN    15
-#define REACTION_MAX    30
-#define SHOT_HOLD       30
-#define SHOT_COOLDOWN   65
+// Triggerbot
+#define TRIG_RADIUS     5      // 11x11 حول الكروسهير
+#define TRIG_MIN        2      // أقل عدد بكسلات حمراء
+#define TRIG_RMIN       12     // تأخير رد قبل الطلقة (مللي ثانية)
+#define TRIG_RMAX       25
+#define TRIG_HOLD       25     // مدة الضغط
+#define TRIG_CD         80     // فاصل بين الطلقات
+#define TRIG_BURST      2      // طلقتين لكل هدف
 
-#define OFFSET_X        0
-#define OFFSET_Y        0
+// Aimbot (قوي + خفيف)
+#define AIM_SMOOTH      0.30f  // نسبة التحرك لكل فحص (0.15 بطيء، 0.5 سريع)
+#define AIM_MAX_STEP    18     // أقصى حركة بالبكسل لكل فحص
+#define AIM_DEADZONE    3      // مسافة الإطلاق
+#define AIM_CLUSTER     45     // نصف قطر تجميع بكسلات الهدف
+#define AIM_MIN_PIX     6      // أقل بكسلات هدف
+#define AIM_FIRE_CD     130    // فاصل بين دفعات الأيمبوت
+#define AIM_BURST       2      // طلقات عند القفل
+#define AIM_FIRE_MIN    25     // تأخير عشوائي قبل الطلقة
+#define AIM_FIRE_MAX    55
 
-#define KEY_TOGGLE      VK_F8
-#define KEY_SAMPLE      VK_F9
+#define KEY_TRIG_TOGGLE VK_F8
+#define KEY_AIM_TOGGLE  VK_F9
 #define KEY_QUIT        VK_F10
-// ----------------------------------------------------------------------------
+// ------------------------------------------------
 
-#if ENEMY_COLOR == 1
-static const int TARGET_R = 250, TARGET_G = 100, TARGET_B = 250;
-#elif ENEMY_COLOR == 2
-static const int TARGET_R = 255, TARGET_G = 255, TARGET_B = 0;
-#else
-#error "ENEMY_COLOR must be 1 (Purple) or 2 (Yellow)"
-#endif
+static const int SCAN_SIZE = FOV * 2 + 1;   // 301
 
-static const int SCAN_SIZE = SCAN_RADIUS * 2 + 1;
-
-// -------------------- Interception API ------------------
+// -------------------- Interception API --------------------
 #define INTERCEPTION_MAX_KEYBOARD 10
 #define INTERCEPTION_MAX_MOUSE    10
 #define INTERCEPTION_MOUSE(i)     (INTERCEPTION_MAX_KEYBOARD + (i) + 1)
@@ -127,7 +116,7 @@ static bool loadInterception(void) {
     return true;
 }
 
-// ------------------------------- Globals ------------------------------------
+// -------------------- Globals --------------------
 static InterceptionContext g_ctx      = nullptr;
 static InterceptionDevice  g_mouse    = 0;
 static HDC                 g_screenDC = nullptr;
@@ -151,45 +140,112 @@ static int randRange(int lo, int hi) {
     return lo + (int)(nextRand() % (uint32_t)(hi - lo + 1));
 }
 
-static inline bool isTargetPixel(int r, int g, int b) {
-    return abs(r - TARGET_R) <= COLOR_TOLERANCE &&
-           abs(g - TARGET_G) <= COLOR_TOLERANCE &&
-           abs(b - TARGET_B) <= COLOR_TOLERANCE;
-}
-
 static void crosshairCenter(int& cx, int& cy) {
-    cx = GetSystemMetrics(SM_CXSCREEN) / 2 + OFFSET_X;
-    cy = GetSystemMetrics(SM_CYSCREEN) / 2 + OFFSET_Y;
+    cx = GetSystemMetrics(SM_CXSCREEN) / 2;
+    cy = GetSystemMetrics(SM_CYSCREEN) / 2;
 }
 
-static int countTargetPixels(int cx, int cy) {
+// قراءة بكسل من البفر: ox,oy = إزاحة عن وسط الكروسهير
+static inline bool bufRed(int ox, int oy) {
+    if (ox < -FOV || ox > FOV || oy < -FOV || oy > FOV) return false;
+    const unsigned char* p = (const unsigned char*)g_bits
+        + ((oy + FOV) * SCAN_SIZE + (ox + FOV)) * 4;
+    int r = p[2], g = p[1], b = p[0];
+    return std::abs(r - 255) <= PIX_TOL &&
+           std::abs(g - 0)   <= PIX_TOL &&
+           std::abs(b - 0)   <= PIX_TOL;
+}
+
+// فحص واحد للشاشة: يغذي التريقر والأيمبوت معاً
+static bool grabScreen(int cx, int cy) {
     if (!BitBlt(g_memDC, 0, 0, SCAN_SIZE, SCAN_SIZE, g_screenDC,
-                cx - SCAN_RADIUS, cy - SCAN_RADIUS, SRCCOPY))
-        return -1;
+                cx - FOV, cy - FOV, SRCCOPY))
+        return false;
     GdiFlush();
-    const unsigned char* p = (const unsigned char*)g_bits;
+    return true;
+}
+
+static int trigCount(void) {
     int hits = 0;
-    const int total = SCAN_SIZE * SCAN_SIZE;
-    for (int i = 0; i < total; ++i, p += 4) {
-        if (isTargetPixel(p[2], p[1], p[0])) ++hits;
-    }
+    for (int oy = -TRIG_RADIUS; oy <= TRIG_RADIUS; ++oy)
+        for (int ox = -TRIG_RADIUS; ox <= TRIG_RADIUS; ++ox)
+            if (bufRed(ox, oy)) ++hits;
     return hits;
 }
 
-// البكسل بالضبط وسط الكروسهير
-static bool centerPixelIsTarget(int cx, int cy) {
-    COLORREF c = GetPixel(g_screenDC, cx, cy);
-    if (c == CLR_INVALID) return false;
-    return isTargetPixel(GetRValue(c), GetGValue(c), GetBValue(c));
+static bool trigCenter(void) {
+    for (int oy = -1; oy <= 1; ++oy)
+        for (int ox = -1; ox <= 1; ++ox)
+            if (bufRed(ox, oy)) return true;
+    return false;
+}
+
+struct AimTarget { int dx, dy, pixels; };
+
+// 1) أقرب بكسل أحمر للكروسهير  2) مركز تجمع البكسلات حوله
+static bool aimFind(AimTarget& t) {
+    const int F2 = FOV * FOV;
+    int bestD2 = 0x7fffffff, bx = 0, by = 0;
+
+    for (int oy = -FOV; oy <= FOV; ++oy) {
+        int maxx = (int)std::sqrt((double)(F2 - oy * oy));
+        for (int ox = -maxx; ox <= maxx; ++ox) {
+            if (!bufRed(ox, oy)) continue;
+            int d2 = ox * ox + oy * oy;
+            if (d2 < bestD2) { bestD2 = d2; bx = ox; by = oy; }
+        }
+    }
+    if (bestD2 == 0x7fffffff) return false;
+
+    long sx = 0, sy = 0;
+    int n = 0;
+    const int R2 = AIM_CLUSTER * AIM_CLUSTER;
+    int y0 = by - AIM_CLUSTER; if (y0 < -FOV) y0 = -FOV;
+    int y1 = by + AIM_CLUSTER; if (y1 >  FOV) y1 =  FOV;
+
+    for (int oy = y0; oy <= y1; ++oy) {
+        int ddy = oy - by;
+        int maxx = (int)std::sqrt((double)(R2 - ddy * ddy));
+        int x0 = bx - maxx; if (x0 < -FOV) x0 = -FOV;
+        int x1 = bx + maxx; if (x1 >  FOV) x1 =  FOV;
+        for (int ox = x0; ox <= x1; ++ox) {
+            if (!bufRed(ox, oy)) continue;
+            sx += ox; sy += oy; ++n;
+        }
+    }
+    if (n < AIM_MIN_PIX) return false;
+
+    t.dx = (int)(sx / n);
+    t.dy = (int)(sy / n);
+    t.pixels = n;
+    return true;
+}
+
+static void moveMouseRelative(int x, int y) {
+    INPUT in = {0};
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = MOUSEEVENTF_MOVE;
+    in.mi.dx = x;
+    in.mi.dy = y;
+    SendInput(1, &in, sizeof(INPUT));
+}
+
+static void pressStopKeys(void) {
+    INPUT k[4] = {};
+    k[0].type = INPUT_KEYBOARD; k[0].ki.wVk = VK_A;
+    k[1].type = INPUT_KEYBOARD; k[1].ki.wVk = VK_D;
+    k[2].type = INPUT_KEYBOARD; k[2].ki.wVk = VK_A; k[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    k[3].type = INPUT_KEYBOARD; k[3].ki.wVk = VK_D; k[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(4, k, sizeof(INPUT));
 }
 
 static void sendLeftClick(void) {
     InterceptionMouseStroke s;
-    memset(&s, 0, sizeof(s));
+    std::memset(&s, 0, sizeof(s));
     s.state = INTERCEPTION_MOUSE_LEFT_BUTTON_DOWN;
     ic_send(g_ctx, g_mouse, reinterpret_cast<const InterceptionStroke*>(&s), 1);
-    Sleep(SHOT_HOLD);
-    memset(&s, 0, sizeof(s));
+    Sleep(TRIG_HOLD);
+    std::memset(&s, 0, sizeof(s));
     s.state = INTERCEPTION_MOUSE_LEFT_BUTTON_UP;
     ic_send(g_ctx, g_mouse, reinterpret_cast<const InterceptionStroke*>(&s), 1);
     ++g_shots;
@@ -238,42 +294,7 @@ static bool keyTapped(int vk) {
     return tapped;
 }
 
-static void sampleColors(void) {
-    int cx, cy;
-    crosshairCenter(cx, cy);
-    enum { Q = 512 };
-    static int cnt[Q], sr[Q], sg[Q], sb[Q];
-    memset(cnt, 0, sizeof(cnt));
-    memset(sr, 0, sizeof(sr));
-    memset(sg, 0, sizeof(sg));
-    memset(sb, 0, sizeof(sb));
-    const int R = 16;
-    for (int y = cy - R; y <= cy + R; ++y) {
-        for (int x = cx - R; x <= cx + R; ++x) {
-            COLORREF c = GetPixel(g_screenDC, x, y);
-            if (c == CLR_INVALID) continue;
-            int r = GetRValue(c), g = GetGValue(c), b = GetBValue(c);
-            int mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
-            int mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
-            if (mx < 110 || (mx - mn) < 70) continue;
-            int k = ((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5);
-            ++cnt[k]; sr[k] += r; sg[k] += g; sb[k] += b;
-        }
-    }
-    printf("[SAMPLE] vivid colors around the crosshair (top 4):\n");
-    for (int n = 0; n < 4; ++n) {
-        int best = -1;
-        for (int i = 0; i < Q; ++i)
-            if (cnt[i] > 0 && (best < 0 || cnt[i] > cnt[best])) best = i;
-        if (best < 0) break;
-        int c = cnt[best];
-        printf("    RGB(%3d,%3d,%3d)  x%d\n", sr[best] / c, sg[best] / c, sb[best] / c, c);
-        cnt[best] = 0;
-    }
-    printf("[SAMPLE] matching now: RGB(%d,%d,%d) +/- %d  (ENEMY_COLOR=%d)\n",
-           TARGET_R, TARGET_G, TARGET_B, COLOR_TOLERANCE, ENEMY_COLOR);
-}
-
+// ==================== Main ====================
 int main(void) {
     SetProcessDPIAware();
     timeBeginPeriod(1);
@@ -282,7 +303,7 @@ int main(void) {
     if (g_rng == 0) g_rng = 0x1234567u;
 
     printf("=====================================================\n");
-    printf("  Valorant TriggerBot - fires on target body only\n");
+    printf("  Valorant External - Triggerbot + Aimbot (Red)\n");
     printf("=====================================================\n");
 
     if (!loadInterception()) { timeEndPeriod(1); return 1; }
@@ -298,7 +319,7 @@ int main(void) {
     for (int i = 0; i < INTERCEPTION_MAX_MOUSE; ++i) {
         InterceptionDevice dev = INTERCEPTION_MOUSE(i);
         wchar_t hwid[512];
-        memset(hwid, 0, sizeof(hwid));
+        std::memset(hwid, 0, sizeof(hwid));
         unsigned int n = ic_get_hardware_id(g_ctx, dev, hwid,
                                             (unsigned int)(sizeof(hwid) - 2));
         if (n > 0) { g_mouse = dev; break; }
@@ -313,7 +334,7 @@ int main(void) {
     g_screenDC = GetDC(nullptr);
     g_memDC = CreateCompatibleDC(g_screenDC);
     BITMAPINFO bmi;
-    memset(&bmi, 0, sizeof(bmi));
+    std::memset(&bmi, 0, sizeof(bmi));
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth = SCAN_SIZE;
     bmi.bmiHeader.biHeight = -SCAN_SIZE;
@@ -330,64 +351,99 @@ int main(void) {
 
     int cx, cy;
     crosshairCenter(cx, cy);
-    printf("Screen       : %d x %d  (crosshair pixel %d,%d)\n",
+    printf("Screen       : %d x %d  (center %d,%d)\n",
            GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), cx, cy);
-    printf("Color        : RGB(%d,%d,%d) +/- %d (%s)\n", TARGET_R, TARGET_G, TARGET_B,
-           COLOR_TOLERANCE, ENEMY_COLOR == 1 ? "Purple preset" : "Yellow preset");
-    printf("Scan         : %dx%d px, need %d matching pixels\n", SCAN_SIZE, SCAN_SIZE, MIN_PIXELS);
-    printf("Timing       : reaction %d-%d ms, hold %d ms, cooldown %d ms\n",
-           REACTION_MIN, REACTION_MAX, SHOT_HOLD, SHOT_COOLDOWN);
-    printf("Hotkeys      : F8 toggle, F9 sample color, F10 quit\n");
+    printf("Color        : RED (255,0,0) +/- %d\n", PIX_TOL);
+    printf("Triggerbot   : F8 | 11x11 | max %d shots | A+D stop\n", TRIG_BURST);
+    printf("Aimbot       : F9 | FOV %dpx | smooth %.2f | maxstep %d | burst %d\n",
+           FOV, AIM_SMOOTH, AIM_MAX_STEP, AIM_BURST);
+    printf("Quit         : F10\n");
     printf("Status       : OFF\n\n");
-    SetConsoleTitleA("Valorant TriggerBot [Interception] - OFF");
+    SetConsoleTitleA("Valorant External [Trigger+Aimbot Red] - OFF");
 
-    bool active = false;
-    bool armed = false;
-    ULONGLONG readyAt = 0;
-    ULONGLONG nextShotAt = 0;
+    bool trigOn = false, aimOn = false;
+    bool trigArmed = false;
+    ULONGLONG trigReady = 0, trigNext = 0, aimNext = 0;
+    int trigBurst = 0;
 
     for (;;) {
         if (keyTapped(KEY_QUIT)) break;
 
-        if (keyTapped(KEY_TOGGLE)) {
-            active = !active;
-            armed = false;
-            printf("Trigger: %s\n", active ? "ON" : "OFF");
-            SetConsoleTitleA(active ? "Valorant TriggerBot [Interception] - ON"
-                                    : "Valorant TriggerBot [Interception] - OFF");
+        if (keyTapped(KEY_TRIG_TOGGLE)) {
+            trigOn = !trigOn;
+            trigArmed = false; trigBurst = 0;
+            printf("Triggerbot: %s\n", trigOn ? "ON" : "OFF");
         }
-
-        if (keyTapped(KEY_SAMPLE)) sampleColors();
-
-        if (!active || !isValorantForeground()) {
-            armed = false;
-            Sleep(1);
-            continue;
+        if (keyTapped(KEY_AIM_TOGGLE)) {
+            aimOn = !aimOn;
+            printf("Aimbot: %s\n", aimOn ? "ON" : "OFF");
         }
+        SetConsoleTitleA((trigOn || aimOn)
+            ? "Valorant External [Trigger+Aimbot Red] - ON"
+            : "Valorant External [Trigger+Aimbot Red] - OFF");
 
-        ULONGLONG now = GetTickCount64();
-        if (now < nextShotAt) { Sleep(1); continue; }
-
-        if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) { armed = false; Sleep(1); continue; }
+        if (!isValorantForeground()) { Sleep(1); continue; }
 
         int tx, ty;
         crosshairCenter(tx, ty);
-        int hits = countTargetPixels(tx, ty);
+        if (!grabScreen(tx, ty)) { Sleep(1); continue; }
 
-        // يطلق فقط إذا كان البكسل بالضبط تحت الكروسهير بلون الهدف
-        if (hits >= MIN_PIXELS && centerPixelIsTarget(tx, ty)) {
-            if (!armed) {
-                armed = true;
-                readyAt = now + (ULONGLONG)randRange(REACTION_MIN, REACTION_MAX);
+        ULONGLONG now = GetTickCount64();
+        bool userFiring = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+
+        // ---------- Triggerbot ----------
+        if (trigOn && !userFiring && now >= trigNext) {
+            if (trigCount() >= TRIG_MIN && trigCenter()) {
+                if (!trigArmed) {
+                    trigArmed = true;
+                    trigReady = now + (ULONGLONG)randRange(TRIG_RMIN, TRIG_RMAX);
+                }
+                if (now >= trigReady && trigBurst < TRIG_BURST) {
+                    pressStopKeys();          // A + D لإيقاف الحركة بسرعة
+                    sendLeftClick();
+                    trigNext = GetTickCount64() + TRIG_CD;
+                    ++trigBurst;
+                    if (trigBurst >= TRIG_BURST) { trigArmed = false; trigBurst = 0; }
+                }
+            } else {
+                trigArmed = false; trigBurst = 0; trigReady = 0;
             }
-            if (now >= readyAt) {
-                sendLeftClick();
-                nextShotAt = GetTickCount64() + SHOT_COOLDOWN;
-                armed = false;
-            }
-        } else {
-            armed = false;  // يقف فور ما يطلع الكروسهير عن الجسم
         }
+
+        // ---------- Aimbot ----------
+        if (aimOn) {
+            AimTarget t;
+            if (aimFind(t)) {
+                int dist = (int)std::sqrt((double)(t.dx * t.dx + t.dy * t.dy));
+
+                if (dist <= AIM_DEADZONE) {
+                    if (!userFiring && now >= aimNext) {
+                        for (int i = 0; i < AIM_BURST; ++i) {
+                            Sleep(randRange(AIM_FIRE_MIN, AIM_FIRE_MAX));
+                            sendLeftClick();
+                            if (i < AIM_BURST - 1) Sleep(20);
+                        }
+                        aimNext = GetTickCount64() + AIM_FIRE_CD;
+                    }
+                } else {
+                    float fx = t.dx * AIM_SMOOTH;
+                    float fy = t.dy * AIM_SMOOTH;
+                    float mag = (float)std::sqrt((double)(fx * fx + fy * fy));
+                    if (mag > AIM_MAX_STEP) {
+                        fx *= (float)AIM_MAX_STEP / mag;
+                        fy *= (float)AIM_MAX_STEP / mag;
+                    }
+                    int mx = (int)fx;
+                    int my = (int)fy;
+                    if (mx == 0 && fx != 0.0f) mx = (fx > 0) ? 1 : -1;
+                    if (my == 0 && fy != 0.0f) my = (fy > 0) ? 1 : -1;
+                    mx += randRange(-1, 1);
+                    my += randRange(-1, 1);
+                    moveMouseRelative(mx, my);
+                }
+            }
+        }
+
         Sleep(1);
     }
 
