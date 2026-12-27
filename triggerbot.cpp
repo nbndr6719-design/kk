@@ -35,16 +35,17 @@
 #define TRIG_HOLD       25     // مدة الضغط
 #define TRIG_CD         80     // فاصل بين الطلقات
 #define TRIG_BURST      2      // طلقتين لكل هدف
+#define STOP_KEY_HOLD   35     // مدة ضغط A+D لإيقاف الحركة
 
 // Aimbot (قوي + خفيف)
-#define AIM_SMOOTH      0.30f  // نسبة التحرك لكل فحص (0.15 بطيء، 0.5 سريع)
-#define AIM_MAX_STEP    18     // أقصى حركة بالبكسل لكل فحص
-#define AIM_DEADZONE    3      // مسافة الإطلاق
-#define AIM_CLUSTER     45     // نصف قطر تجميع بكسلات الهدف
-#define AIM_MIN_PIX     6      // أقل بكسلات هدف
-#define AIM_FIRE_CD     130    // فاصل بين دفعات الأيمبوت
-#define AIM_BURST       2      // طلقات عند القفل
-#define AIM_FIRE_MIN    25     // تأخير عشوائي قبل الطلقة
+#define AIM_SMOOTH      0.30f
+#define AIM_MAX_STEP    18
+#define AIM_DEADZONE    3
+#define AIM_CLUSTER     45
+#define AIM_MIN_PIX     6
+#define AIM_FIRE_CD     130
+#define AIM_BURST       2
+#define AIM_FIRE_MIN    25
 #define AIM_FIRE_MAX    55
 
 #define KEY_TRIG_TOGGLE VK_F8
@@ -180,7 +181,7 @@ static bool trigCenter(void) {
     return false;
 }
 
-struct AimTarget { int dx, dy, pixels; };
+struct AimTarget { int dx, dy; };
 
 // 1) أقرب بكسل أحمر للكروسهير  2) مركز تجمع البكسلات حوله
 static bool aimFind(AimTarget& t) {
@@ -217,7 +218,6 @@ static bool aimFind(AimTarget& t) {
 
     t.dx = (int)(sx / n);
     t.dy = (int)(sy / n);
-    t.pixels = n;
     return true;
 }
 
@@ -230,14 +230,22 @@ static void moveMouseRelative(int x, int y) {
     SendInput(1, &in, sizeof(INPUT));
 }
 
+// ===== FIXED: A و D بالكود الصحيح + وقفة قصيرة بين الضغط والرفع =====
 static void pressStopKeys(void) {
     INPUT k[4] = {};
-    k[0].type = INPUT_KEYBOARD; k[0].ki.wVk = VK_A;
-    k[1].type = INPUT_KEYBOARD; k[1].ki.wVk = VK_D;
-    k[2].type = INPUT_KEYBOARD; k[2].ki.wVk = VK_A; k[2].ki.dwFlags = KEYEVENTF_KEYUP;
-    k[3].type = INPUT_KEYBOARD; k[3].ki.wVk = VK_D; k[3].ki.dwFlags = KEYEVENTF_KEYUP;
-    SendInput(4, k, sizeof(INPUT));
+    k[0].type = INPUT_KEYBOARD; k[0].ki.wVk = 'A'; k[0].ki.wScan = (WORD)MapVirtualKeyA('A', 0);
+    k[1].type = INPUT_KEYBOARD; k[1].ki.wVk = 'D'; k[1].ki.wScan = (WORD)MapVirtualKeyA('D', 0);
+    SendInput(2, k, sizeof(INPUT));
+
+    Sleep(STOP_KEY_HOLD);
+
+    INPUT u[2] = {};
+    u[0].type = INPUT_KEYBOARD; u[0].ki.wVk = 'A'; u[0].ki.wScan = (WORD)MapVirtualKeyA('A', 0); u[0].ki.dwFlags = KEYEVENTF_KEYUP;
+    u[1].type = INPUT_KEYBOARD; u[1].ki.wVk = 'D'; u[1].ki.wScan = (WORD)MapVirtualKeyA('D', 0); u[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, u, sizeof(INPUT));
+    (void)k;
 }
+// ====================================================================
 
 static void sendLeftClick(void) {
     InterceptionMouseStroke s;
